@@ -35,6 +35,38 @@ class TestAgentQuerySecurity(unittest.IsolatedAsyncioTestCase):
         self.mock_creds = MagicMock(spec=Credentials)
         self.mock_settings = agent_query.tool_settings
         self.mock_context = MagicMock(spec=ToolContext)
+        self.mock_context.user_id = "alice@example.com"
+
+    def test_tool_settings_max_query_result_rows_matches_limit(self):
+        """BigtableToolSettings should not cap results below MAX_NUM_TESTS."""
+        self.assertEqual(
+            agent_query.tool_settings.max_query_result_rows,
+            agent_query.MAX_NUM_TESTS,
+        )
+
+    def test_get_patient_key_extracts_dynamic_identity_as_bytes(self):
+        """_get_patient_key reads user_id or session.user_id as UTF-8 bytes."""
+        direct_ctx = MagicMock(spec=ToolContext)
+        direct_ctx.user_id = "  alice@example.com  "
+        self.assertEqual(
+            agent_query._get_patient_key(direct_ctx), b"alice@example.com"
+        )
+
+        session_ctx = MagicMock(spec=ToolContext)
+        session_ctx.user_id = None
+        session_ctx.session = MagicMock(user_id="bob@example.com")
+        self.assertEqual(
+            agent_query._get_patient_key(session_ctx), b"bob@example.com"
+        )
+
+        empty_ctx = MagicMock(spec=ToolContext)
+        empty_ctx.user_id = None
+        empty_ctx.session = None
+        with self.assertRaises(ValueError):
+            agent_query._get_patient_key(empty_ctx)
+
+        with self.assertRaises(ValueError):
+            agent_query._get_patient_key(None)
 
     def test_agent_query_does_not_expose_raw_bigtable_toolset(self):
         """Agent_Query must only expose scoped GoogleTool wrappers."""
@@ -92,6 +124,7 @@ class TestAgentQuerySecurity(unittest.IsolatedAsyncioTestCase):
         mock_execute_sql.assert_awaited_once()
         kwargs = mock_execute_sql.call_args.kwargs
         self.assertIn("WHERE _key = @patient_key", kwargs["query"])
+        self.assertNotIn("alice@example.com", kwargs["query"])
         self.assertNotIn("john.doe@gmail.com", kwargs["query"])
         self.assertIn(
             "before=>TIMESTAMP('2026-02-01T00:00:00+00:00')", kwargs["query"]
@@ -101,7 +134,7 @@ class TestAgentQuerySecurity(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("latest_n=>10", kwargs["query"])
         self.assertEqual(
-            kwargs["parameters"], {"patient_key": b"john.doe@gmail.com"}
+            kwargs["parameters"], {"patient_key": b"alice@example.com"}
         )
 
     @patch.object(
@@ -147,9 +180,10 @@ class TestAgentQuerySecurity(unittest.IsolatedAsyncioTestCase):
         mock_execute_sql.assert_awaited_once()
         kwargs = mock_execute_sql.call_args.kwargs
         self.assertIn("WHERE _key = @patient_key", kwargs["query"])
+        self.assertNotIn("alice@example.com", kwargs["query"])
         self.assertNotIn("john.doe@gmail.com", kwargs["query"])
         self.assertEqual(
-            kwargs["parameters"], {"patient_key": b"john.doe@gmail.com"}
+            kwargs["parameters"], {"patient_key": b"alice@example.com"}
         )
 
     @patch.object(
@@ -168,9 +202,10 @@ class TestAgentQuerySecurity(unittest.IsolatedAsyncioTestCase):
         mock_execute_sql.assert_awaited_once()
         kwargs = mock_execute_sql.call_args.kwargs
         self.assertIn("WHERE _key = @patient_key", kwargs["query"])
+        self.assertNotIn("alice@example.com", kwargs["query"])
         self.assertNotIn("john.doe@gmail.com", kwargs["query"])
         self.assertEqual(
-            kwargs["parameters"], {"patient_key": b"john.doe@gmail.com"}
+            kwargs["parameters"], {"patient_key": b"alice@example.com"}
         )
 
     @patch.object(
@@ -189,9 +224,13 @@ class TestAgentQuerySecurity(unittest.IsolatedAsyncioTestCase):
             num_tests=5,
         )
         all_kwargs = mock_execute_sql.call_args.kwargs
-        self.assertIn("SELECT tests as results", all_kwargs["query"])
+        self.assertIn(
+            "FROM UNPACK((SELECT tests as results FROM `patients`",
+            all_kwargs["query"],
+        )
+        self.assertNotIn("WHERE results IS NOT NULL", all_kwargs["query"])
         self.assertEqual(
-            all_kwargs["parameters"], {"patient_key": b"john.doe@gmail.com"}
+            all_kwargs["parameters"], {"patient_key": b"alice@example.com"}
         )
 
         mock_execute_sql.reset_mock()
@@ -205,12 +244,14 @@ class TestAgentQuerySecurity(unittest.IsolatedAsyncioTestCase):
         )
         glucose_kwargs = mock_execute_sql.call_args.kwargs
         self.assertIn(
-            "SELECT tests[@test_name] as results", glucose_kwargs["query"]
+            "FROM UNPACK((SELECT tests[@test_name] as results FROM `patients`",
+            glucose_kwargs["query"],
         )
+        self.assertIn("WHERE results IS NOT NULL", glucose_kwargs["query"])
         self.assertNotIn("Glucose", glucose_kwargs["query"])
         self.assertEqual(
             glucose_kwargs["parameters"],
-            {"patient_key": b"john.doe@gmail.com", "test_name": b"Glucose"},
+            {"patient_key": b"alice@example.com", "test_name": b"Glucose"},
         )
 
     def test_naive_datetime_normalized_to_utc(self):
