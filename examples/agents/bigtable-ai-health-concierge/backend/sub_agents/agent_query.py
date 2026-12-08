@@ -23,9 +23,6 @@ PROJECT_ID = os.getenv("GOOGLE_CLOUD_PROJECT")
 LOCATION = os.getenv("GOOGLE_CLOUD_LOCATION")
 BIGTABLE_INSTANCE_ID = os.getenv("BIGTABLE_INSTANCE_ID")
 
-# TODO(security): Derive patient key dynamically from authenticated
-# session/ToolContext instead of using a static demo key (tracked in PR #261).
-DEFAULT_PATIENT_KEY = b"john.doe@gmail.com"
 DEFAULT_BEFORE_TIMESTAMP = datetime.max.replace(tzinfo=timezone.utc)
 DEFAULT_AFTER_TIMESTAMP = datetime.fromisoformat("1970-01-01T00:00:00+00:00")
 MAX_NUM_TESTS = 300
@@ -41,7 +38,7 @@ TestName = Literal[
 ]
 ALLOWED_TEST_NAMES: frozenset[str] = frozenset(get_args(TestName))
 
-tool_settings = BigtableToolSettings()
+tool_settings = BigtableToolSettings(max_query_result_rows=MAX_NUM_TESTS)
 application_default_credentials, _ = google.auth.default()
 credentials_config = BigtableCredentialsConfig(
     credentials=application_default_credentials
@@ -49,6 +46,20 @@ credentials_config = BigtableCredentialsConfig(
 
 
 logger = logging.getLogger(__name__)
+
+
+def _get_patient_key(tool_context: ToolContext) -> bytes:
+    """Extracts the authenticated user identity from ToolContext as UTF-8 bytes."""
+    if not tool_context:
+        raise ValueError("ToolContext is required.")
+    user_id = getattr(tool_context, "user_id", None)
+    if not user_id:
+        session = getattr(tool_context, "session", None)
+        if session:
+            user_id = getattr(session, "user_id", None)
+    if not user_id or not isinstance(user_id, str) or not user_id.strip():
+        raise ValueError("No user identity found in ToolContext.")
+    return user_id.strip().encode("utf-8")
 
 
 def _format_sql_timestamp(value: datetime) -> str:
@@ -119,23 +130,27 @@ async def _query_test_results(
     before_iso = _format_sql_timestamp(before)
     after_iso = _format_sql_timestamp(after)
     validated_num_tests = _validate_num_tests(num_tests)
+    patient_key = _get_patient_key(tool_context)
 
-    parameters: dict[str, bytes] = {"patient_key": DEFAULT_PATIENT_KEY}
+    parameters: dict[str, bytes] = {"patient_key": patient_key}
     if test_name == "all":
-        projection = "tests"
+        inner_projection = "tests as results"
+        where_clause = ""
     else:
-        projection = "tests[@test_name]"
+        inner_projection = "tests[@test_name] as results"
+        where_clause = "WHERE results IS NOT NULL "
         parameters["test_name"] = test_name.encode("utf-8")
 
     # Bigtable GoogleSQL requires table-valued function arguments (before,
     # after, latest_n) to resolve to compile-time literals; values are strictly
     # validated above, while _key and test_name are bound via query parameters.
     query = (
-        f"SELECT {projection} as results, DATE(_timestamp) as date "
-        "FROM UNPACK((SELECT tests FROM `patients`("
+        "SELECT results, DATE(_timestamp) as date "
+        f"FROM UNPACK((SELECT {inner_projection} FROM `patients`("
         f"WITH_HISTORY=>TRUE, before=>TIMESTAMP('{before_iso}'), "
         f"after=>TIMESTAMP('{after_iso}'), latest_n=>{validated_num_tests}) "
         "WHERE _key = @patient_key)) "
+        f"{where_clause}"
         "ORDER BY _timestamp DESC LIMIT 300"
     )
     return await _execute_scoped_sql(
@@ -181,6 +196,7 @@ async def get_prescriptions(
     tool_context: ToolContext,
 ):
     """Returns a list of prescriptions, refill dates in YYYY-MM-DD format and doctor notes."""
+    patient_key = _get_patient_key(tool_context)
     query = (
         "SELECT prescriptions FROM patients(WITH_HISTORY=>FALSE) "
         "WHERE _key = @patient_key LIMIT 300"
@@ -190,7 +206,7 @@ async def get_prescriptions(
         credentials=credentials,
         settings=settings,
         tool_context=tool_context,
-        parameters={"patient_key": DEFAULT_PATIENT_KEY},
+        parameters={"patient_key": patient_key},
     )
 
 
@@ -211,6 +227,7 @@ async def get_visits(
     """
     before_iso = _format_sql_timestamp(before)
     after_iso = _format_sql_timestamp(after)
+    patient_key = _get_patient_key(tool_context)
     query = (
         "SELECT visits, DATE(_timestamp) as date "
         "FROM UNPACK((SELECT visits FROM patients("
@@ -224,7 +241,7 @@ async def get_visits(
         credentials=credentials,
         settings=settings,
         tool_context=tool_context,
-        parameters={"patient_key": DEFAULT_PATIENT_KEY},
+        parameters={"patient_key": patient_key},
     )
 
 
