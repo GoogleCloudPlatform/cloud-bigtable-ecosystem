@@ -47,14 +47,25 @@ def _format_display_name(email: str) -> str:
     return email.split('@')[0].replace('.', ' ').title()
 
 
+def _is_demo_bypass_enabled() -> bool:
+    """Allows request-level demo identity overrides only in debug mode or when explicitly enabled."""
+    return bool(app.debug or os.getenv("ALLOW_DEMO_BYPASS", "").strip().lower() == "true")
+
+
+def _apply_demo_user_session(user_email: str) -> tuple[str, str]:
+    """Stores a demo user identity in the session and returns (name, email)."""
+    session.pop('force_login', None)
+    session['email'] = user_email
+    session['name'] = _format_display_name(user_email)
+    return session['name'], session['email']
+
+
 def _resolve_identity():
-    """Returns (name, email) from ?user= query param, active session, or CLI parameter."""
-    user_param = request.args.get('user', '').strip()
-    if user_param:
-        session.pop('force_login', None)
-        session['email'] = user_param
-        session['name'] = _format_display_name(user_param)
-        return session['name'], session['email']
+    """Returns (name, email) from ?user= query param (when bypass enabled), active session, or CLI parameter."""
+    if _is_demo_bypass_enabled():
+        user_param = request.args.get('user', '').strip()
+        if user_param:
+            return _apply_demo_user_session(user_param)
 
     if 'email' in session and session['email']:
         return session.get('name', _format_display_name(session['email'])), session['email']
@@ -70,12 +81,11 @@ def login():
     frontend_host = request.host.split(':')[0] if request.host else '127.0.0.1'
     if frontend_host not in ('localhost', '127.0.0.1'):
         frontend_host = '127.0.0.1'
-    user_param = request.args.get('user', '').strip()
-    if user_param:
-        session.pop('force_login', None)
-        session['email'] = user_param
-        session['name'] = _format_display_name(user_param)
-        return redirect(f"http://{frontend_host}:3000/chat")
+    if _is_demo_bypass_enabled():
+        user_param = request.args.get('user', '').strip()
+        if user_param:
+            _apply_demo_user_session(user_param)
+            return redirect(f"http://{frontend_host}:3000/chat")
 
     if DEMO_PATIENT_EMAIL and not session.get('force_login'):
         return redirect(f"http://{frontend_host}:3000/chat")
@@ -103,12 +113,13 @@ def get_user():
 @app.route('/api/chat', methods=['POST'])
 def chat():
     _, user_email = _resolve_identity()
-    data = request.json or {}
-    user_val = data.get("user")
-    if not user_email and isinstance(user_val, str) and user_val.strip():
-        user_email = user_val.strip()
-        session['email'] = user_email
-        session['name'] = _format_display_name(user_email)
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        data = {}
+    if not user_email and _is_demo_bypass_enabled():
+        user_val = data.get("user")
+        if isinstance(user_val, str) and user_val.strip():
+            _, user_email = _apply_demo_user_session(user_val.strip())
 
     if not user_email:
         return jsonify({"error": "Unauthorized"}), 401
